@@ -1,0 +1,107 @@
+name: "Phase 2 — CI/CD Build & SSH Deploy"
+
+# Activez ce workflow en Phase 2 (et désactivez 01-ci-build.yml)
+on:
+  workflow_dispatch:
+  # Décommentez les 2 lignes suivantes pour activer le déploiement auto sur main :
+  # push:
+  #   branches: ["main"]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      sha: ${{ steps.short.outputs.val }}
+
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Calculer le SHA court
+        id: short
+        run: echo "val=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Installer Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Lint et vérification TypeScript
+        run: |
+          npm ci
+          npm run lint
+          npm run typecheck
+
+      - name: Activer Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Authentification GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Générer les tags de l'image
+        id: img_meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+
+      - name: Builder et pousser sur GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.img_meta.outputs.tags }}
+          labels: ${{ steps.img_meta.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ steps.short.outputs.val }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-vm:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Déployer sur la VM via SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VM_HOST }}
+          username: ${{ secrets.VM_USER }}
+          key: ${{ secrets.VM_SSH_KEY }}
+          port: ${{ secrets.VM_SSH_PORT || 22 }}
+          script_stop: true
+          script: |
+            cd "${{ secrets.VM_APP_DIR }}"
+            export IMAGE_TAG="${{ needs.build-and-push.outputs.sha }}"
+            docker compose -f docker-compose.prod.yml pull app
+            docker compose -f docker-compose.prod.yml up -d --remove-orphans
+
+            echo "Vérification de santé sur /api/health..."
+            for i in $(seq 1 15); do
+              if curl -fsS http://127.0.0.1:3000/api/health; then
+                echo ""
+                echo "Déploiement validé ($IMAGE_TAG)"
+                docker image prune -f
+                exit 0
+              fi
+              sleep 2
+            done
+
+            echo "Échec du healthcheck !"
+            docker compose -f docker-compose.prod.yml logs --tail=50 app
+            exit 1

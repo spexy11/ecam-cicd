@@ -1,0 +1,16 @@
+# Alternative Phase 2 (modèle Pull) :
+# Lancez en complément de docker-compose.prod.yml :
+#   docker compose -f docker-compose.prod.yml -f deploy/docker-compose.watchtower.yml up -d
+services:
+  watchtower:
+    image: containrrr/watchtower:latest
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Monte les identifiants GHCR pour pouvoir pull une image privée
+      - ${HOME}/.docker/config.json:/config.json:ro
+    command:
+      - "--label-enable"
+      - "--cleanup"
+      - "--interval"
+      - "60"
